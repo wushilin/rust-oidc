@@ -679,7 +679,23 @@ async fn an_application_is_renamed_from_its_overview() {
     assert!(refused.body.contains("needs a display name"), "{}", refused.body);
 
     // The same client id and secret still work, and the error a user sees
-    // names the application by its new name.
+    // names the application by its new name. Not the administrator, who is exempt
+    // from assignment.
+    let bob = "bob@contoso.com";
+    rust_oidc::users::create(
+        &s.pool,
+        &f.tenant,
+        rust_oidc::users::NewUser {
+            upn: bob,
+            password: &f.password,
+            display_name: None,
+            given_name: None,
+            family_name: None,
+            email: None,
+        },
+    )
+    .await
+    .unwrap();
     apps::set_password_grant_allowed(&s.pool, &app, true).await.unwrap();
     let sp = apps::service_principal(&s.pool, &f.tenant.id, &app.app_id)
         .await
@@ -693,7 +709,7 @@ async fn an_application_is_renamed_from_its_overview() {
                 ("grant_type", "password"),
                 ("client_id", &f.web.app_id),
                 ("client_secret", &f.web.secret),
-                ("username", &f.upn),
+                ("username", bob),
                 ("password", &f.password),
                 ("scope", "openid"),
             ],
@@ -752,4 +768,73 @@ async fn another_tenants_admin_cannot_rename_an_application() {
         apps::find(&s.pool, &victim.app_id).await.unwrap().unwrap().display_name,
         "fabrikam-api"
     );
+}
+
+// ---- assignment required ----
+
+/// The switch under Authentication turns the requirement on and off, the Users
+/// and groups page says which it is, and each change has its audit row.
+#[tokio::test]
+async fn assignment_required_is_switched_from_the_console() {
+    let s = TestServer::start().await;
+    let f = admin_fixture(&s).await;
+    let b = signed_in_admin(&s, &f).await;
+    let url = s.url(&format!("/admin/tenants/{}/apps/{}", f.tenant.id, f.web.app_id));
+    let ticked = r#"name="require_assignment" checked"#;
+
+    let form = b.get(&format!("{url}/authentication")).await;
+    assert!(form.body.contains(r#"name="require_assignment""#), "{}", form.body);
+    assert!(!form.body.contains(ticked), "off by default: {}", form.body);
+
+    for (required, says) in [(true, "Assignment is required"), (false, "Assignment is not required")] {
+        let mut fields = vec![("op", "assignment_required")];
+        if required {
+            fields.push(("require_assignment", "on"));
+        }
+        let saved = b.post(&url, &fields).await;
+        assert_eq!(saved.status, 303, "{}", saved.body);
+        assert!(
+            saved
+                .location
+                .as_deref()
+                .is_some_and(|l| l.ends_with("/authentication")),
+            "{:?}",
+            saved.location
+        );
+        let sp = apps::service_principal(&s.pool, &f.tenant.id, &f.web.app_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sp.app_role_assignment_required, required);
+        let form = b.get(&format!("{url}/authentication")).await;
+        assert_eq!(form.body.contains(ticked), required, "{}", form.body);
+        let users = b.get(&format!("{url}/users")).await;
+        assert!(users.body.contains(says), "{}", users.body);
+    }
+    assert_eq!(audit_rows(&s, "admin.app.assignment_required").await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_viewer_cannot_change_assignment_required() {
+    let s = TestServer::start().await;
+    let f = user_fixture(&s).await;
+    bind_in_own_tenant(&s, &f, RoleId::ApplicationViewer).await;
+    let b = signed_in_admin(&s, &f).await;
+    let url = s.url(&format!("/admin/tenants/{}/apps/{}", f.tenant.id, f.web.app_id));
+
+    let form = b.get(&format!("{url}/authentication")).await;
+    assert_eq!(form.status, 200);
+    assert!(
+        !form.body.contains("Save assignment requirement"),
+        "a viewer is not offered the button"
+    );
+    let refused = b
+        .post(&url, &[("op", "assignment_required"), ("require_assignment", "on")])
+        .await;
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    let sp = apps::service_principal(&s.pool, &f.tenant.id, &f.web.app_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!sp.app_role_assignment_required, "nothing changed");
 }

@@ -2257,3 +2257,23 @@ Both depart from Entra; the owner chose them.
 - Migration 0029 adds logout continuation state and expiry indexes. Server
   maintenance prunes in batches of 256 rows per table. It checks every 30
   seconds when caught up and pauses briefly between batches during a backlog.
+
+### Assignment required in the console
+
+- The application's Authentication page has an "Assignment required" switch, closing
+  that gap in decision 88. It runs the existing `SetAssignmentRequired` transaction
+  (`App:Write`, `admin.app.assignment_required`), so it is a form of its own rather
+  than one more box in "Sign-in and grants".
+- Users and groups states whether assignment is required. It used to say only what
+  happens "when" it is, which read as if assigning people kept everyone else out.
+- The default stays off, as Entra documents for registered applications and for
+  `appRoleAssignmentRequired` in Microsoft Graph.
+- **Administrators are exempt from assignment** (the owner's decision): a Global
+  Administrator at every application, a Tenant Administrator at those of their own
+  tenant, whether the role is held directly or through a group. Entra exempts its
+  Global Administrator. The exemption replaces the assignment only: a disabled
+  account, MFA, an application that does not accept other tenants, and the home
+  tenant's own policy all still refuse.
+- Unchanged: My apps lists only assigned applications, and the Auth API credential
+  check still needs a real assignment, so that an application cannot test an
+  administrator's password without one.

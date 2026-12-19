@@ -772,7 +772,8 @@ async fn groups_wids_and_assignment_required() {
         &s.pool,
         rust_oidc::admin::bindings::PrincipalType::User,
         &f.user_id,
-        rust_oidc::rbac::RoleId::TenantAdministrator,
+        // Not an administrator of the tenant, who would be exempt from assignment.
+        rust_oidc::rbac::RoleId::UserAdministrator,
         &rust_oidc::rbac::Scope::Tenants(vec![f.tenant.id.clone()]),
         "test",
     )
@@ -832,7 +833,7 @@ async fn groups_wids_and_assignment_required() {
     let id = decode_unverified(body["id_token"].as_str().unwrap());
     assert_eq!(id["groups"], serde_json::json!([engineering]), "by object id, as Entra");
     assert_eq!(id["roles"], serde_json::json!(["Reader"]), "client app roles via group");
-    assert_eq!(id["wids"], serde_json::json!([directory::GLOBAL_ADMINISTRATOR]));
+    assert_eq!(id["wids"], serde_json::json!([directory::USER_ADMINISTRATOR]));
 }
 
 #[tokio::test]

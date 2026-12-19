@@ -346,6 +346,15 @@ async fn an_unassigned_user_is_refused_before_the_password_is_weighed() {
         assignment_id: assignment.id,
     };
     txn::run(&w.s.pool, &Actor::Cli, &unassign).await.into_result().unwrap();
+    // An administrator is exempt from assignment when signing in, but not here:
+    // an application may not try an administrator's password without one.
+    bind(
+        &w.s,
+        &bea,
+        rust_oidc::rbac::RoleId::TenantAdministrator,
+        rust_oidc::rbac::Scope::Tenants(vec![w.tid()]),
+    )
+    .await;
     for _ in 0..5 {
         let (_, body) = w.check(&token, "bea@contoso.com", "Wrong-Horse-9", "000000").await;
         assert_eq!(body, FAILED);

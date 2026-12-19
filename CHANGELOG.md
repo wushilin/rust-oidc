@@ -3,6 +3,20 @@
 Notable changes to rust-oidc. Releases before 0.6.0 are described on their
 [GitHub release pages](https://github.com/wushilin/rust-oidc/releases).
 
+## Unreleased
+
+### Added
+
+- The console can require assignment: "Assignment required" on an application's
+  Authentication page, which only the command line could set before. Users and
+  groups says whether it is on. It stays off by default.
+
+### Changed
+
+- Administrators no longer need to be assigned to an application that requires
+  it: a Global Administrator for any application, a Tenant Administrator for those
+  of their own tenant. All other sign-in checks still apply.
+
 ## 0.7.0
 
 ### Added

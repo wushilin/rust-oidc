@@ -626,7 +626,17 @@ async fn assignment_finding(
     };
     let sp = client_sp.expect("client_requires implies a service principal");
     let assigned = apps::user_is_assigned(pool, &sp.id, admin_user_id).await?;
-    Ok(if assigned {
+    let exemption = crate::access::assignment_exemption(pool, &sp.tenant_id, admin_user_id).await?;
+    Ok(if let (false, Some(role)) = (assigned, exemption) {
+        Finding::new(
+            Requirement::Assignment,
+            Verdict::Pass,
+            format!(
+                "Required, and your own account is exempt as {}. Anybody else signing in needs one, unless they are exempt too.{resource_note}",
+                role.display_name()
+            ),
+        )
+    } else if assigned {
         Finding::new(
             Requirement::Assignment,
             Verdict::Pass,

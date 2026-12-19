@@ -31,7 +31,7 @@ use crate::txn::ops::apps::{
     AddAppCertificate, AddAppRole, AddAppScope, AddAppSecret, AddIdentifierUri, AddRedirectUri, AssignApp, CreateApp,
     GrantAppRole, GrantAuthApiPermission, RemoveAppCertificate, RemoveAppSecret, RemoveIdentifierUri,
     RemoveRedirectUri, RenameApp, RevokeAppRole, RevokeAuthApiPermission, SaveAppFlags, SetAppLogo,
-    SetGroupMembershipClaims, UnassignApp,
+    SetAssignmentRequired, SetGroupMembershipClaims, UnassignApp,
 };
 use crate::txn::{self, Actor, Outcome, Refusal, Transaction};
 use crate::util::now;
@@ -150,6 +150,8 @@ pub enum AppOp {
     Rename,
     /// `allow_password_grant` and the two implicit toggles, saved together.
     Flags,
+    /// Whether only assigned accounts may sign in (Entra's "Assignment required?").
+    AssignmentRequired,
     /// Which groups its tokens carry.
     GroupClaims,
     SecretAdd,
@@ -197,7 +199,9 @@ impl AppOp {
     fn section(self) -> AppSection {
         match self {
             Self::Rename | Self::Logo => AppSection::Overview,
-            Self::Flags | Self::RedirectUriAdd | Self::RedirectUriRemove => AppSection::Authentication,
+            Self::Flags | Self::AssignmentRequired | Self::RedirectUriAdd | Self::RedirectUriRemove => {
+                AppSection::Authentication
+            }
             Self::GroupClaims => AppSection::TokenConfiguration,
             Self::SecretAdd | Self::SecretRemove | Self::CertificateAdd | Self::CertificateRemove => {
                 AppSection::Credentials
@@ -228,6 +232,7 @@ impl AppOp {
     pub const ALL: &'static [AppOp] = &[
         Self::Rename,
         Self::Flags,
+        Self::AssignmentRequired,
         Self::GroupClaims,
         Self::SecretAdd,
         Self::SecretRemove,
@@ -270,6 +275,7 @@ impl AppOp {
         match self {
             Self::Rename => "rename",
             Self::Flags => "flags",
+            Self::AssignmentRequired => "assignment_required",
             Self::GroupClaims => "group_claims",
             Self::SecretAdd => "secret_add",
             Self::SecretRemove => "secret_remove",
@@ -335,6 +341,7 @@ impl AppOp {
             | Self::AuthApiRevoke => ASSIGNMENT_WRITE,
             Self::Rename
             | Self::Flags
+            | Self::AssignmentRequired
             | Self::GroupClaims
             | Self::RedirectUriAdd
             | Self::RedirectUriRemove
@@ -360,6 +367,7 @@ impl AppOp {
         Some(match self {
             Self::Rename => TxnKind::RenameApp,
             Self::Flags => TxnKind::SaveAppFlags,
+            Self::AssignmentRequired => TxnKind::SetAssignmentRequired,
             Self::GroupClaims => TxnKind::SetGroupMembershipClaims,
             Self::SecretAdd => TxnKind::AddAppSecret,
             Self::SecretRemove => TxnKind::RemoveAppSecret,
@@ -448,6 +456,7 @@ const PRINCIPAL_TYPE: &str = "principal_type";
 const ASSIGNMENT: &str = "assignment";
 const ALLOW_PASSWORD_GRANT: &str = "allow_password_grant";
 const REQUIRE_MFA: &str = "require_mfa";
+const REQUIRE_ASSIGNMENT: &str = "require_assignment";
 const ACCEPT_OTHER_TENANTS: &str = "accept_other_tenants";
 const ALLOW_ID_TOKEN: &str = "allow_id_token_implicit";
 const ALLOW_ACCESS_TOKEN: &str = "allow_access_token_implicit";
@@ -718,8 +727,9 @@ async fn detail(
                 mfa_enforced: tenant.settings.enforces_mfa(),
             };
             format!(
-                "{}{}",
+                "{}{}{}",
                 redirect_section(&url, &csrf, &redirect_uris, may_write),
+                assignment_required_form(&url, &csrf, sp.as_ref(), may_write),
                 flags_form(&url, &csrf, app, switches, may_write)
             )
         }
@@ -749,12 +759,11 @@ async fn detail(
         AppSection::Assignments => {
             let roles = apps::roles(&st.pool, app).await.unwrap_or_default();
             let assigned = apps::assignments(&st.pool, &tenant.id, app).await.unwrap_or_default();
-            let accepts_others = apps::service_principal(&st.pool, &tenant.id, &app.app_id)
+            let sp = apps::service_principal(&st.pool, &tenant.id, &app.app_id)
                 .await
                 .ok()
-                .flatten()
-                .is_some_and(|sp| sp.accept_other_tenants);
-            assignment_section(&url, &csrf, &assigned, &roles, tenant, accepts_others, may_assign)
+                .flatten();
+            assignment_section(&url, &csrf, &assigned, &roles, tenant, sp.as_ref(), may_assign)
         }
         AppSection::Permissions => {
             let roles = apps::roles(&st.pool, app).await.unwrap_or_default();
@@ -1132,6 +1141,37 @@ carry. Nothing is changed and no password is asked for.</p>
         r#"{form}<p class="verdict {class}">{headline}</p>{flows}{sections}"#,
         class = if report.works { "works" } else { "refused" },
         headline = e(&report.headline),
+    )
+}
+
+/// Entra's "Assignment required?". A form of its own, as it is a transaction of
+/// its own.
+fn assignment_required_form(url: &str, csrf: &str, sp: Option<&apps::ServicePrincipal>, may_write: bool) -> String {
+    let Some(sp) = sp else {
+        return String::new();
+    };
+    format!(
+        r#"<h2>Who can sign in</h2><form method="post" action="{url}">{csrf}
+<input type="hidden" name="{op_field}" value="{op}">
+<label><input type="checkbox" name="{REQUIRE_ASSIGNMENT}"{on}{disabled}> Assignment required</label>
+<p class="muted">Only users assigned under <a href="{users}">Users and groups</a>, directly or through a group, can
+sign in. When off, every account of this tenant can. Accounts of other tenants must always be assigned.
+Global Administrators, and this tenant's Tenant Administrators, never need to be.</p>{save}</form>"#,
+        url = e(url),
+        op_field = AppOp::FIELD,
+        op = AppOp::AssignmentRequired.as_str(),
+        on = if sp.app_role_assignment_required {
+            " checked"
+        } else {
+            ""
+        },
+        disabled = if may_write { "" } else { " disabled" },
+        users = e(&format!("{url}/{}", AppSection::Assignments.path())),
+        save = if may_write {
+            r#"<div class="actions"><button type="submit">Save assignment requirement</button></div>"#
+        } else {
+            ""
+        },
     )
 }
 
@@ -1622,9 +1662,21 @@ fn assignment_section(
     assignments: &[apps::Assignment],
     roles: &[apps::AppRole],
     tenant: &Tenant,
-    accepts_others: bool,
+    sp: Option<&apps::ServicePrincipal>,
     may_assign: bool,
 ) -> String {
+    let accepts_others = sp.is_some_and(|sp| sp.accept_other_tenants);
+    let who_may = match sp.map(|sp| sp.app_role_assignment_required) {
+        Some(true) => {
+            "<strong>Assignment is required</strong>: only these people can sign in to it, and \
+             administrators of the tenant or of the whole deployment."
+        }
+        Some(false) => {
+            "<strong>Assignment is not required</strong>: every account of this tenant can sign in to it, \
+             assigned or not."
+        }
+        None => "Whether assignment is required could not be read.",
+    };
     let user_roles: Vec<&apps::AppRole> = roles
         .iter()
         .filter(|r| r.enabled && r.allows(MemberType::User))
@@ -1741,8 +1793,10 @@ fn assignment_section(
     };
     format!(
         r#"<h2>Users and groups</h2><p class="sub">Who is assigned to this application, and the roles they were
-given. When assignment is required, only these people can sign in to it; a group assigns its members.</p>
-<table><tr><th>Who</th><th>Type</th><th>Roles</th><th></th></tr>{rows}</table>{add}"#
+given; a group assigns its direct members.</p>
+<p>{who_may} <a href="{authentication}">Change under Authentication</a></p>
+<table><tr><th>Who</th><th>Type</th><th>Roles</th><th></th></tr>{rows}</table>{add}"#,
+        authentication = e(&format!("{url}/{}", AppSection::Authentication.path())),
     )
 }
 
@@ -2054,6 +2108,14 @@ async fn apply(
             };
             redirect(st, &actor, &t).await
         }
+        AppOp::AssignmentRequired => {
+            let t = SetAssignmentRequired {
+                tenant_id,
+                app_id,
+                required: checked(form, REQUIRE_ASSIGNMENT),
+            };
+            redirect(st, &actor, &t).await
+        }
         AppOp::Logo => {
             use crate::logos::{Image, LibraryIcon, Logo};
             let logo = match LogoChoice::parse(field(form, LOGO_CHOICE)) {
@@ -2338,6 +2400,7 @@ mod tests {
         }
         for op in [
             AppOp::Flags,
+            AppOp::AssignmentRequired,
             AppOp::RedirectUriAdd,
             AppOp::RedirectUriRemove,
             AppOp::IdentifierUriAdd,

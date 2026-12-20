@@ -19,6 +19,7 @@ use crate::apps::{self, ServicePrincipal};
 use crate::db::Handle;
 use crate::directory::PrincipalType;
 use crate::error::{AadError, Aadsts, OAuthError};
+use crate::rbac::RoleId;
 use crate::tenant::{self, Tenant};
 use crate::users::{self, AuthResult, AuthTrace, User};
 use crate::util::now;
@@ -232,6 +233,44 @@ impl Decision {
     }
 }
 
+/// The role that lets the user sign in to every application of the tenant
+/// without being assigned, if they hold one: Global Administrator anywhere, and
+/// Tenant Administrator in the tenant it is held in, directly or through a group.
+/// It stands in for the assignment only; every other check still applies.
+pub async fn assignment_exemption<'c>(
+    db: impl Handle<'c>,
+    app_tenant_id: &str,
+    user_id: &str,
+) -> anyhow::Result<Option<RoleId>> {
+    let mut conn = db.acquire().await?;
+    assignment_exemption_in(&mut conn, app_tenant_id, user_id).await
+}
+
+pub(crate) async fn assignment_exemption_in(
+    conn: &mut crate::db::Conn,
+    app_tenant_id: &str,
+    user_id: &str,
+) -> anyhow::Result<Option<RoleId>> {
+    let held = crate::admin::bindings::effective_for_user_in(conn, user_id).await?;
+    Ok(held
+        .into_iter()
+        .find(|b| b.role.exempt_from_assignment() && b.scope.covers(app_tenant_id))
+        .map(|b| b.role))
+}
+
+/// Assigned to the application, or exempt from having to be.
+async fn assigned_or_exempt_in(
+    conn: &mut crate::db::Conn,
+    app_tenant: &Tenant,
+    sp: &ServicePrincipal,
+    user_id: &str,
+) -> anyhow::Result<bool> {
+    Ok(apps::user_is_assigned_in(&mut *conn, &sp.id, user_id).await?
+        || assignment_exemption_in(&mut *conn, &app_tenant.id, user_id)
+            .await?
+            .is_some())
+}
+
 /// Whether `user` may sign in to the application `sp` of `app_tenant`. The user
 /// is already known to be live and enabled; this is about the application.
 pub async fn decide<'c>(
@@ -264,14 +303,14 @@ pub(crate) async fn decide_in(
     let refusal = if outsider {
         if !sp.accept_other_tenants {
             Some(Refusal::OtherTenantsNotAccepted)
-        } else if !apps::user_is_assigned_in(&mut *conn, &sp.id, &user.id).await? {
+        } else if !assigned_or_exempt_in(&mut *conn, app_tenant, sp, &user.id).await? {
             Some(Refusal::NotAssigned)
         } else if !home_allows_in(&mut *conn, &home, &user.id).await?.0 {
             Some(Refusal::HomeDisallows)
         } else {
             None
         }
-    } else if sp.app_role_assignment_required && !apps::user_is_assigned_in(&mut *conn, &sp.id, &user.id).await? {
+    } else if sp.app_role_assignment_required && !assigned_or_exempt_in(&mut *conn, app_tenant, sp, &user.id).await? {
         Some(Refusal::NotAssigned)
     } else {
         None
@@ -512,7 +551,10 @@ pub(crate) async fn explain_in(
         Some(t) => users::find_by_upn_in(&mut *conn, &t.id, upn).await?,
         None => None,
     };
+    // An exempt administrator of another tenant is reported on only where the
+    // exemption has an effect, so this does not otherwise say who is one.
     let assigned = match &user {
+        Some(u) if sp.accept_other_tenants => assigned_or_exempt_in(&mut *conn, app_tenant, sp, &u.id).await?,
         Some(u) => apps::user_is_assigned_in(&mut *conn, &sp.id, &u.id).await?,
         None => false,
     };
@@ -573,10 +615,25 @@ pub(crate) async fn explain_in(
     }
     if via.is_empty() {
         let needed = outsider || sp.app_role_assignment_required;
+        let exemption = if needed {
+            assignment_exemption_in(&mut *conn, &app_tenant.id, &user.id).await?
+        } else {
+            None
+        };
         assignment.push(line(
-            if needed { Mark::Fail } else { Mark::Note },
+            if needed && exemption.is_none() {
+                Mark::Fail
+            } else {
+                Mark::Note
+            },
             "Not assigned, directly or through any group",
         ));
+        if let Some(role) = exemption {
+            assignment.push(line(
+                Mark::Pass,
+                format!("Exempt from assignment as {}", role.display_name()),
+            ));
+        }
     }
     for (how, roles) in &via {
         let roles = if roles.is_empty() {

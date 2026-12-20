@@ -211,6 +211,22 @@ impl RoleId {
         }
     }
 
+    /// Whether its holder signs in to applications without being assigned, in
+    /// the tenants the grant covers. Entra exempts its Global Administrator;
+    /// a tenant's administrator is that role within the tenant.
+    pub fn exempt_from_assignment(self) -> bool {
+        match self {
+            Self::GlobalAdministrator | Self::TenantAdministrator => true,
+            Self::TenantViewer
+            | Self::UserAdministrator
+            | Self::UserViewer
+            | Self::GroupsAdministrator
+            | Self::GroupViewer
+            | Self::ApplicationAdministrator
+            | Self::ApplicationViewer => false,
+        }
+    }
+
     pub fn actions(self) -> Vec<Action> {
         let mut out: Vec<Action> = Vec::new();
         match self {

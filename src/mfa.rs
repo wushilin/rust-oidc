@@ -860,8 +860,8 @@ enum Tickets {
 /// The live second step a ticket names, in this tenant, whose password was
 /// right. A code page shown after a wrong password ([`begin_unverified`]) is
 /// never returned here, so no page that reads a ticket this way can turn one
-/// into a sign-in; the two sign-in pages that show such a page, and answer its
-/// code without signing anyone in, read it with [`pending_either`].
+/// into a sign-in; the sign-in pages that show such a page, and answer its code
+/// without signing anyone in, read it with [`pending_either`].
 pub async fn pending<'c>(db: impl Handle<'c>, ticket: &str, tenant_id: &str) -> anyhow::Result<Option<Pending>> {
     let mut conn = db.acquire().await?;
     pending_in(&mut conn, ticket, tenant_id).await

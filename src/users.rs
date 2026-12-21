@@ -302,19 +302,7 @@ pub async fn settle_attempt<'c>(db: impl Handle<'c>, user_id: &str, attempt: Att
             clear_failures_in(&mut conn, user_id).await?;
             Ok(false)
         }
-        Attempt::Failed => {
-            let row: Option<(i64,)> = sqlx::query_as(crate::db::qc(
-                &conn,
-                "SELECT failed_logins FROM users WHERE id = ? AND deleted_at IS NULL",
-            ))
-            .bind(user_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-            match row {
-                Some((failed,)) => count_failure_in(&mut conn, user_id, failed, now()).await,
-                None => Ok(false),
-            }
-        }
+        Attempt::Failed => count_failure_in(&mut conn, user_id, now()).await,
     }
 }
 
@@ -335,20 +323,30 @@ pub async fn is_locked<'c>(db: impl Handle<'c>, user_id: &str) -> anyhow::Result
 }
 
 /// One more wrong attempt, locking the account at the threshold. True when this
-/// one locked it.
-async fn count_failure_in(conn: &mut crate::db::Conn, user_id: &str, failed: i64, ts: i64) -> anyhow::Result<bool> {
-    let failures = failed + 1;
-    let locked_until = (failures >= LOCKOUT_THRESHOLD).then(|| ts + lockout_secs(failures));
+/// one left it locked. The database adds the one, so attempts made at the same
+/// moment are each counted.
+async fn count_failure_in(conn: &mut crate::db::Conn, user_id: &str, ts: i64) -> anyhow::Result<bool> {
     sqlx::query(crate::db::qc(
         conn,
-        "UPDATE users SET failed_logins = ?, locked_until = ? WHERE id = ?",
+        "UPDATE users SET failed_logins = failed_logins + 1 WHERE id = ?",
     ))
-    .bind(failures)
-    .bind(locked_until)
     .bind(user_id)
     .execute(&mut *conn)
     .await?;
-    Ok(locked_until.is_some())
+    let row: Option<(i64,)> = sqlx::query_as(crate::db::qc(conn, "SELECT failed_logins FROM users WHERE id = ?"))
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let failures = row.map_or(0, |(n,)| n);
+    if failures < LOCKOUT_THRESHOLD {
+        return Ok(false);
+    }
+    sqlx::query(crate::db::qc(conn, "UPDATE users SET locked_until = ? WHERE id = ?"))
+        .bind(ts + lockout_secs(failures))
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(true)
 }
 
 async fn clear_failures_in(conn: &mut crate::db::Conn, user_id: &str) -> anyhow::Result<()> {
@@ -375,11 +373,10 @@ async fn check_password_in(
         password_hash: Option<String>,
         #[sqlx(try_from = "crate::db::Flag")]
         enabled: bool,
-        failed_logins: i64,
         locked_until: Option<i64>,
     }
     let row: Option<Row> = sqlx::query_as(
-        crate::db::qc(conn, "SELECT id, password_hash, enabled, failed_logins, locked_until FROM users WHERE tenant_id = ? AND upn_folded = ? AND deleted_at IS NULL"),
+        crate::db::qc(conn, "SELECT id, password_hash, enabled, locked_until FROM users WHERE tenant_id = ? AND upn_folded = ? AND deleted_at IS NULL"),
     )
     .bind(&tenant.id)
     .bind(crate::util::fold(upn))
@@ -404,7 +401,7 @@ async fn check_password_in(
         .is_some_and(|h| verify_password(password, h));
     if !ok {
         if counting == Counting::Now {
-            trace.lockout_triggered = count_failure_in(&mut *conn, &row.id, row.failed_logins, ts).await?;
+            trace.lockout_triggered = count_failure_in(&mut *conn, &row.id, ts).await?;
         }
         return Ok((AuthResult::InvalidCredentials, trace));
     }

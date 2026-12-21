@@ -191,7 +191,9 @@ async fn a_code_page_after_a_wrong_password_signs_nobody_in_anywhere() {
         at_device.body
     );
     assert_eq!(sessions_of(&s, &f.user_id).await, 0);
-    assert_eq!(counter(&s, &f.user_id).await, (0, None), "nothing counted either way");
+    // My Account spent the ticket: a right code after a wrong password is one
+    // factor right, which counts, there as on the page that showed it.
+    assert_eq!(counter(&s, &f.user_id).await, (1, None));
 }
 
 /// At My Account: a wrong code after a right password counts, re-entering the
@@ -313,5 +315,143 @@ async fn guessing_at_a_new_phone_from_a_session_is_locked_out() {
         !refused.body.contains("Set up your authenticator"),
         "a locked account replaced its authenticator: {}",
         refused.body
+    );
+}
+
+// ---- the same rule on both pages under Enforced ----
+
+/// A sign-in page of either surface: the browser and the page asking for a
+/// name and password.
+async fn entry(s: &TestServer, f: &UserFixture, device: bool) -> (Browser, Page) {
+    if device {
+        let user_code = device_code(s, f).await;
+        device_entry(s, f, &user_code).await
+    } else {
+        let b = Browser::new();
+        let page = b.get(&my_account(s, f)).await;
+        (b, page)
+    }
+}
+
+/// My Account and the device sign-in, where MFA is enforced: a wrong password
+/// leads to the code page, and only a right code after it counts. An unknown
+/// name reads the same.
+#[tokio::test]
+async fn under_enforced_a_stranger_cannot_lock_an_account_on_either_page() {
+    for device in [false, true] {
+        let s = TestServer::start().await;
+        let (f, secret) = alice(&s).await;
+        set_mode(&s, &f.tenant.id, MfaMode::Enforced).await;
+
+        // Neither factor right, more often than the lockout threshold.
+        for _ in 0..12 {
+            let (b, page) = entry(&s, &f, device).await;
+            let page = b.login(&page, &f.upn, "Wrong-Horse-9").await;
+            assert!(page.body.contains("Enter code"), "device {device}: {}", page.body);
+            let after = send_code(&b, &page, "000000").await;
+            assert!(after.body.contains(WRONG_CODE_PAGE), "device {device}: {}", after.body);
+        }
+        assert_eq!(counter(&s, &f.user_id).await, (0, None), "device {device}");
+
+        let (b, page) = entry(&s, &f, device).await;
+        let page = b.login(&page, "nobody@contoso.com", "Wrong-Horse-9").await;
+        assert!(page.body.contains("Enter code"), "device {device}: {}", page.body);
+        let after = send_code(&b, &page, "000000").await;
+        assert!(after.body.contains(WRONG_CODE_PAGE), "device {device}: {}", after.body);
+
+        // The code right and the password not: counted, and nobody signed in.
+        let (b, page) = entry(&s, &f, device).await;
+        let page = b.login(&page, &f.upn, "Wrong-Horse-9").await;
+        let after = send_code(&b, &page, &fresh_code(&secret, 1)).await;
+        assert!(after.body.contains("AADSTS50126"), "device {device}: {}", after.body);
+        assert_eq!(counter(&s, &f.user_id).await, (1, None), "device {device}");
+        assert_eq!(sessions_of(&s, &f.user_id).await, 0, "device {device}");
+    }
+}
+
+/// Elsewhere a wrong password still counts at once, and shows no code page: it
+/// would say which accounts have an authenticator.
+#[tokio::test]
+async fn under_permissive_a_wrong_password_counts_at_once_on_both_pages() {
+    for device in [false, true] {
+        let s = TestServer::start().await;
+        let (f, _) = alice(&s).await;
+        let (b, page) = entry(&s, &f, device).await;
+        let page = b.login(&page, &f.upn, "Wrong-Horse-9").await;
+        assert!(page.body.contains("AADSTS50126"), "device {device}: {}", page.body);
+        assert_eq!(counter(&s, &f.user_id).await, (1, None), "device {device}");
+    }
+}
+
+/// Code pages opened before a lockout are no free guesses after it: even the
+/// right code is refused while the account is locked, and is not spent.
+#[tokio::test]
+async fn a_lockout_holds_on_code_pages_already_open() {
+    for device in [false, true] {
+        let s = TestServer::start().await;
+        let (f, secret) = alice(&s).await;
+        let (b, page) = entry(&s, &f, device).await;
+        let page = b.login(&page, &f.upn, &f.password).await;
+        assert!(page.body.contains("Enter code"), "{}", page.body);
+        sqlx::query(rust_oidc::db::q(
+            &s.pool,
+            "UPDATE users SET failed_logins = 10, locked_until = ? WHERE id = ?",
+        ))
+        .bind(now() + 3600)
+        .bind(&f.user_id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let code = fresh_code(&secret, 1);
+        let after = send_code(&b, &page, &code).await;
+        assert!(after.body.contains(LOCKED), "device {device}: {}", after.body);
+        assert_eq!(sessions_of(&s, &f.user_id).await, 0, "device {device}");
+        assert!(
+            mfa::check(&s.pool, &f.user_id, &code).await.unwrap().is_some(),
+            "not spent"
+        );
+    }
+}
+
+/// At the device sign-in, whether the account may use the application is said
+/// only after the code: before it, it would say that the password was right.
+#[tokio::test]
+async fn the_device_sign_in_refuses_an_unassigned_account_only_after_the_code() {
+    let s = TestServer::start().await;
+    let (f, secret) = alice(&s).await;
+    let sp = rust_oidc::apps::service_principal(&s.pool, &f.tenant.id, &f.web.app_id)
+        .await
+        .unwrap()
+        .unwrap();
+    rust_oidc::apps::set_assignment_required(&s.pool, &sp.id, true)
+        .await
+        .unwrap();
+    let (b, page) = entry(&s, &f, true).await;
+    let page = b.login(&page, &f.upn, &f.password).await;
+    assert!(page.body.contains("Enter code"), "{}", page.body);
+    let after = send_code(&b, &page, &fresh_code(&secret, 1)).await;
+    assert!(after.body.contains("AADSTS50105"), "{}", after.body);
+    assert_eq!(sessions_of(&s, &f.user_id).await, 0);
+}
+
+/// Wrong attempts made at the same moment are each counted.
+#[tokio::test]
+async fn attempts_at_the_same_moment_are_each_counted() {
+    use rust_oidc::users::{self, Attempt};
+    let s = TestServer::start().await;
+    let f = user_fixture(&s).await;
+    let tries = (0..9).map(|_| {
+        let (pool, id) = (s.pool.clone(), f.user_id.clone());
+        tokio::spawn(async move { users::settle_attempt(&pool, &id, Attempt::Failed).await.unwrap() })
+    });
+    for t in tries.collect::<Vec<_>>() {
+        assert!(!t.await.unwrap(), "below the threshold");
+    }
+    assert_eq!(counter(&s, &f.user_id).await, (9, None));
+    assert!(
+        users::settle_attempt(&s.pool, &f.user_id, Attempt::Failed)
+            .await
+            .unwrap(),
+        "the tenth locks"
     );
 }

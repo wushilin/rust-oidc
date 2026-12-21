@@ -701,7 +701,8 @@ pub async fn password(
     let scope = param(params, "scope").ok_or_else(|| AadError::missing_parameter("scope"))?;
 
     let sp = apps::service_principal(&st.pool, &tenant.id, &client.app.app_id).await?;
-    let (outcome, trace) = crate::access::authenticate(&st.pool, tenant, sp.as_ref(), username, password).await?;
+    let (outcome, trace) =
+        crate::credentials::verify_password_only(&st.pool, tenant, sp.as_ref(), username, password).await?;
     audit::sign_in_failure(
         st,
         &tenant.id,

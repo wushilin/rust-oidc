@@ -127,14 +127,34 @@ fn every_file_that_checks_a_password_or_a_code_holds_its_refusals() {
         // The password grant, held in routes/token.rs.
         "src/routes/user_grants.rs",
     ];
+    /// The gateway, which every one of them asks.
+    const GATEWAY: &str = "src/credentials.rs";
+    const CALLS: &[&str] = &[
+        "credentials::verify_",
+        "credentials::confirm_with_code",
+        "mfa::verify_new(",
+    ];
+    assert_eq!(files_with(CALLS, &[GATEWAY]), HELD);
+}
+
+/// Nobody goes round the gateway: the checks behind it, and the lockout count,
+/// are asked by `src/credentials.rs` alone.
+#[test]
+fn only_the_gateway_checks_a_credential() {
     /// Where the checks themselves are written.
     const CHECKS: &[&str] = &["src/access.rs", "src/mfa.rs", "src/users.rs"];
     const CALLS: &[&str] = &[
         "users::authenticate",
         "access::authenticate",
+        "settle_attempt(",
         "mfa::check",
-        "mfa::verify_new(",
     ];
+    assert_eq!(files_with(CALLS, CHECKS), ["src/credentials.rs"]);
+}
+
+/// The files under `src/` with a line of code containing one of `calls`, sorted,
+/// leaving out `except`.
+fn files_with(calls: &[&str], except: &[&str]) -> Vec<String> {
     fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -155,13 +175,13 @@ fn every_file_that_checks_a_password_or_a_code_holds_its_refusals() {
             source
                 .lines()
                 .filter(|line| !line.trim_start().starts_with("//"))
-                .any(|line| CALLS.iter().any(|call| line.contains(call)))
+                .any(|line| calls.iter().any(|call| line.contains(call)))
         })
         .map(|path| path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"))
-        .filter(|path| !CHECKS.contains(&path.as_str()))
+        .filter(|path| !except.contains(&path.as_str()))
         .collect();
     checking.sort();
-    assert_eq!(checking, HELD);
+    checking
 }
 
 /// The clock starts when the form has arrived, not when it began to: sending it

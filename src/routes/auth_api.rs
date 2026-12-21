@@ -73,6 +73,35 @@ fn mask_password(password: &str) -> String {
     }
 }
 
+/// How many digits an authenticator code has.
+const CODE_DIGITS: usize = 6;
+
+/// How many characters are shown at each end of what was sent as a code but is
+/// not one.
+const CODE_ENDS_SHOWN: usize = 2;
+
+/// The code field for the server log. Six digits are shown as sent: a code is
+/// good for one time step only. Anything else is often a password typed at the
+/// wrong prompt, so only its first and last two characters are shown
+/// (`password@` becomes `pa*****d@`). Four characters or fewer have nothing
+/// between those ends, and are shown whole. Counted in characters, not bytes.
+fn loggable_code(sent: &str) -> String {
+    if sent.len() == CODE_DIGITS && sent.bytes().all(|b| b.is_ascii_digit()) {
+        return sent.to_string();
+    }
+    let last_shown_from = sent.chars().count().saturating_sub(CODE_ENDS_SHOWN);
+    sent.chars()
+        .enumerate()
+        .map(|(i, c)| {
+            if i < CODE_ENDS_SHOWN || i >= last_shown_from {
+                c
+            } else {
+                MASK
+            }
+        })
+        .collect()
+}
+
 /// What the caller sends.
 #[derive(Deserialize)]
 struct Check {
@@ -219,15 +248,15 @@ pub async fn authenticate(
         );
     };
     // The server log (not the audit log) shows what was sent, for an operator
-    // working out why a prompt fails. The code is shown as sent: it is good for
-    // one time step only.
+    // working out why a prompt fails: the password masked, and the code only if
+    // it is one.
     let verified = verify(&st, &tenant, &app, &sp, &check).await;
     tracing::info!(
         tenant = %tenant.id,
         client_id = %app.app_id,
         upn = %check.upn,
         password = %mask_password(&check.password),
-        otp = %check.otp,
+        otp = %loggable_code(&check.otp),
         result = matches!(verified, Ok(Some(_))),
         "auth api credential check"
     );
@@ -402,7 +431,7 @@ async fn succeeded(st: &AppState, tenant: &Tenant, app: &Application, sp: &Servi
 
 #[cfg(test)]
 mod tests {
-    use super::mask_password;
+    use super::{loggable_code, mask_password};
 
     #[test]
     fn masks_all_but_the_ends() {
@@ -416,5 +445,29 @@ mod tests {
         assert_eq!(mask_password(""), "");
         assert_eq!(mask_password("a"), "*");
         assert_eq!(mask_password("ab"), "**");
+    }
+
+    #[test]
+    fn a_six_digit_code_is_logged_as_sent() {
+        assert_eq!(loggable_code("012345"), "012345");
+    }
+
+    #[test]
+    fn what_is_not_a_code_is_masked_between_its_ends() {
+        assert_eq!(loggable_code("password@"), "pa*****d@");
+        assert_eq!(loggable_code("abcdef"), "ab**ef");
+        assert_eq!(loggable_code("12345"), "12*45", "too short for a code");
+        assert_eq!(loggable_code("1234567"), "12***67", "too long for a code");
+        assert_eq!(loggable_code("123 456"), "12***56");
+        assert_eq!(loggable_code("pässwörd"), "pä****rd", "by characters, not bytes");
+        assert_eq!(loggable_code("١٢٣٤٥٦"), "١٢**٥٦", "digits, but not of a code");
+        assert_eq!(loggable_code("ééé"), "ééé", "six bytes, three characters");
+    }
+
+    #[test]
+    fn a_short_code_is_logged_whole() {
+        for sent in ["", "1", "ab", "abc", "abcd", "é", "日本", "😀😀😀"] {
+            assert_eq!(loggable_code(sent), sent);
+        }
     }
 }

@@ -3,6 +3,14 @@
 Notable changes to rust-oidc. Releases before 0.6.0 are described on their
 [GitHub release pages](https://github.com/wushilin/rust-oidc/releases).
 
+## Unreleased
+
+### Fixed
+
+- The server log of Auth API credential checks shows the code field as sent only
+  when it is six digits. A password sent in its place was logged in full; now only
+  its first and last two characters are shown.
+
 ## 0.7.1
 
 ### Added

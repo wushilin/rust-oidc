@@ -1574,6 +1574,10 @@ sent, and the result. This is the process log, not the audit log, whose rule
 against secrets still holds. The code is good for one time step only. Note that
 the masked form shows the password's length and two of its characters: whoever
 reads the server log reads that too.
+*Changed after 0.7.1 (the owner asked for it):* the code is logged as sent only when
+it is six digits. Bots, and people at the wrong prompt, send the password in its
+place, which put passwords in the log. Anything else shows its first and last two
+characters with the rest masked; four characters or fewer are shown whole.
 *To reverse:* remove the `tracing::info!` in `routes::auth_api::authenticate`.
 
 ## Migration order

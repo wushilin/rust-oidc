@@ -3,7 +3,7 @@
 Notable changes to rust-oidc. Releases before 0.6.0 are described on their
 [GitHub release pages](https://github.com/wushilin/rust-oidc/releases).
 
-## Unreleased
+## 0.7.1
 
 ### Added
 
@@ -16,6 +16,25 @@ Notable changes to rust-oidc. Releases before 0.6.0 are described on their
 - Administrators no longer need to be assigned to an application that requires
   it: a Global Administrator for any application, a Tenant Administrator for those
   of their own tenant. All other sign-in checks still apply.
+- Single Logout keeps a progress tab and opens each application in a tab of its
+  own. An application that does not answer within 45 seconds is passed over, and
+  the logout is reported as partial.
+- On Unix, a new SQLite database and the directories made for it are readable by
+  their owner only. Existing files keep their permissions; `docs/databases.md`
+  says how to restrict them.
+- Expired SAML state is removed in the background, in small batches.
+
+### Fixed
+
+- Signing out ends the browser session and its SAML participants together, and
+  reports an error if that could not be saved.
+- A SAML assertion is issued only when its Name ID and SessionIndex match what was
+  stored for the session, so a later logout request can match it.
+
+### Upgrading
+
+- Migration 0029 runs at startup. A logout in progress during the upgrade can still
+  finish.
 
 ## 0.7.0
 

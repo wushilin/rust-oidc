@@ -1583,7 +1583,14 @@ characters with the rest masked; four characters or fewer are shown whole.
 authenticator, locked, throttled) answered faster than one that weighs a password. A
 check that takes longer is answered when it is done. Refusals of the calling
 application itself (token, request format, its own limit) say nothing about a user
-and are not held.
+and are not held. The sign-in forms (application, My Account, device code, console)
+are held too, by one layer on their routes (`routes::floor`): every answer to a post
+there but a redirect waits, code pages included, since under Enforced a right and a
+wrong password both lead to one. The clock starts once the whole form has arrived, or
+sending it slowly would use the wait up. The password grant holds its own errors.
+The wait is where the answer leaves, not inside a shared "verify" function: counting
+the failure, its audit row and the code page come after the check and differ by
+reason, and waiting inside would keep a database connection.
 *To reverse:* remove the `tracing::info!` in `routes::auth_api::authenticate`.
 
 ## Migration order

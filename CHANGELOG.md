@@ -12,7 +12,9 @@ Notable changes to rust-oidc. Releases before 0.6.0 are described on their
   its first and last two characters are shown.
 - A failed Auth API credential check is answered no sooner than 300 ms after the
   request arrived, so its speed does not say whether the account exists, is
-  assigned or is locked. A successful check is answered at once.
+  assigned or is locked. A successful check is answered at once. The same holds
+  for the sign-in pages (applications, My Account, device code and the console)
+  and the password grant.
 
 ## 0.7.1
 

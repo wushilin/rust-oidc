@@ -3,6 +3,7 @@ pub mod auth_api;
 mod authorize;
 mod device;
 pub mod discovery;
+pub mod floor;
 mod front_door;
 mod logout;
 mod myaccount;
@@ -38,8 +39,20 @@ pub fn router(state: AppState) -> Router {
             HeaderValue::from_static("*"),
         ));
 
+    // Where a sign-in form is posted: a refusal there is not answered at once.
+    let sign_in = Router::new()
+        .route("/{tenant}/login", post(authorize::login))
+        .route(
+            "/{tenant}/oauth2/deviceauth",
+            get(device::deviceauth_get).post(device::deviceauth_post),
+        )
+        .route("/{tenant}/myaccount", get(myaccount::page).post(myaccount::post))
+        .merge(crate::admin::routes::sign_in_router())
+        .layer(axum::middleware::from_fn(floor::hold_unfinished_sign_in));
+
     let routes = Router::new()
         .merge(public_metadata)
+        .merge(sign_in)
         .route(
             "/{tenant}/oauth2/v2.0/token",
             post(token::token).options(token::preflight),
@@ -48,7 +61,6 @@ pub fn router(state: AppState) -> Router {
             "/{tenant}/oauth2/v2.0/authorize",
             get(authorize::authorize).post(authorize::authorize),
         )
-        .route("/{tenant}/login", post(authorize::login))
         .route("/{tenant}/saml2", get(saml::endpoint).post(saml::endpoint))
         .route("/{tenant}/saml2/logout/{request_id}", get(saml::logout_progress))
         .route(
@@ -56,12 +68,7 @@ pub fn router(state: AppState) -> Router {
             get(saml::metadata),
         )
         .route("/{tenant}/oauth2/v2.0/devicecode", post(device::devicecode))
-        .route(
-            "/{tenant}/oauth2/deviceauth",
-            get(device::deviceauth_get).post(device::deviceauth_post),
-        )
         .route("/{tenant}/oauth2/v2.0/logout", get(logout::logout).post(logout::logout))
-        .route("/{tenant}/myaccount", get(myaccount::page).post(myaccount::post))
         .route("/{tenant}/myaccount/{tab}", get(myaccount::tab_page))
         .route("/{tenant}/myaccount/apps/{app}/logo", get(myaccount::logo))
         .route("/{tenant}/api/v1/authenticate", post(auth_api::authenticate))

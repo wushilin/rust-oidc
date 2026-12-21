@@ -21,7 +21,7 @@
 //! - **Say why a check failed.** Every failure about the user is the same answer,
 //!   byte for byte, so the endpoint cannot be used to learn which accounts exist,
 //!   which are disabled, or whether a password was right. The reason goes to the
-//!   audit log. Nor does the time it takes: see [`REJECTION_FLOOR`].
+//!   audit log. Nor does the time it takes: see [`floor`].
 //!
 //! A check counts toward the account's lockout only when exactly one of the two
 //! factors is right: a right code with a wrong password, or a right password
@@ -37,7 +37,6 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::AppState;
@@ -48,25 +47,13 @@ use crate::db::{Actor, Event};
 use crate::error::AadError;
 use crate::ratelimit::{Hit, Limit, app_key};
 use crate::routes::audit::{self, Channel, SignInReason, clip};
+use crate::routes::floor;
 use crate::tenant::{self, Tenant};
 use crate::users::{self, Attempt, AuthResult, User};
 
 /// The one answer to every failed check about the user.
 const FAILED_CODE: &str = "invalid_credentials";
 const FAILED_MESSAGE: &str = "The user name, password or code is not valid.";
-
-/// The soonest a failed check is answered, from when the request was received.
-/// A check that stops early (an account not assigned, locked, or over its limit)
-/// would otherwise answer sooner than one that weighs a password, and say so by
-/// its speed. Well above what a whole check takes; one that takes longer is
-/// answered as soon as it is done.
-const REJECTION_FLOOR: Duration = Duration::from_millis(300);
-
-/// Wait until [`REJECTION_FLOOR`] after `received`, or not at all if that has
-/// passed.
-async fn hold_rejection(received: Instant) {
-    tokio::time::sleep_until(received + REJECTION_FLOOR).await;
-}
 
 /// The character that stands in for the hidden part of a password in the log.
 const MASK: char = '*';
@@ -279,11 +266,11 @@ pub async fn authenticate(
     match verified {
         Ok(Some(user)) => succeeded(&st, &tenant, &app, &sp, &user).await,
         Ok(None) => {
-            hold_rejection(received).await;
+            floor::hold(received).await;
             failed()
         }
         Err(e) => {
-            hold_rejection(received).await;
+            floor::hold(received).await;
             AadError::from(e).into_response()
         }
     }
@@ -453,22 +440,7 @@ async fn succeeded(st: &AppState, tenant: &Tenant, app: &Application, sp: &Servi
 
 #[cfg(test)]
 mod tests {
-    use super::{REJECTION_FLOOR, hold_rejection, loggable_code, mask_password};
-    use std::time::Duration;
-    use tokio::time::Instant;
-
-    #[tokio::test]
-    async fn a_rejection_waits_only_for_what_is_left_of_the_floor() {
-        let received = Instant::now();
-        hold_rejection(received).await;
-        assert!(received.elapsed() >= REJECTION_FLOOR);
-
-        // Already late: answered at once.
-        let received = Instant::now() - Duration::from_secs(1);
-        let asked = Instant::now();
-        hold_rejection(received).await;
-        assert!(asked.elapsed() < REJECTION_FLOOR / 2);
-    }
+    use super::{loggable_code, mask_password};
 
     #[test]
     fn masks_all_but_the_ends() {

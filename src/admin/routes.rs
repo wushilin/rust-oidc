@@ -102,6 +102,12 @@ pub fn checked(form: &Params, name: &str) -> bool {
     form.contains_key(name)
 }
 
+/// The console's sign-in form, apart so that its refusals can be held
+/// (`crate::routes::floor`).
+pub fn sign_in_router() -> Router<AppState> {
+    Router::new().route("/admin/signin", post(signin))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/admin", get(index))
@@ -110,7 +116,6 @@ pub fn router() -> Router<AppState> {
             "/admin/find",
             get(crate::admin::find::page).post(crate::admin::find::post),
         )
-        .route("/admin/signin", post(signin))
         .route("/admin/signout", post(signout))
         // Platform pages. No `{tenant}` segment: a platform-scope grant covers
         // every tenant, so there is no scope comparison for a URL key to reach.

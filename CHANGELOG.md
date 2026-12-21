@@ -3,6 +3,19 @@
 Notable changes to rust-oidc. Releases before 0.6.0 are described on their
 [GitHub release pages](https://github.com/wushilin/rust-oidc/releases).
 
+## 0.7.2
+
+### Fixed
+
+- The server log of Auth API credential checks shows the code field as sent only
+  when it is six digits. A password sent in its place was logged in full; now only
+  its first and last two characters are shown.
+- A failed Auth API credential check is answered no sooner than 300 ms after the
+  request arrived, so its speed does not say whether the account exists, is
+  assigned or is locked. A successful check is answered at once. The same holds
+  for the sign-in pages (applications, My Account, device code and the console)
+  and the password grant.
+
 ## 0.7.1
 
 ### Added

@@ -1574,6 +1574,23 @@ sent, and the result. This is the process log, not the audit log, whose rule
 against secrets still holds. The code is good for one time step only. Note that
 the masked form shows the password's length and two of its characters: whoever
 reads the server log reads that too.
+*Changed after 0.7.1 (the owner asked for it):* the code is logged as sent only when
+it is six digits. Bots, and people at the wrong prompt, send the password in its
+place, which put passwords in the log. Anything else shows its first and last two
+characters with the rest masked; four characters or fewer are shown whole.
+*Also after 0.7.1 (the owner asked for it):* a failed check is answered no sooner than
+300 ms after the request arrived, because checks that stop early (not assigned, no
+authenticator, locked, throttled) answered faster than one that weighs a password. A
+check that takes longer is answered when it is done. Refusals of the calling
+application itself (token, request format, its own limit) say nothing about a user
+and are not held. The sign-in forms (application, My Account, device code, console)
+are held too, by one layer on their routes (`routes::floor`): every answer to a post
+there but a redirect waits, code pages included, since under Enforced a right and a
+wrong password both lead to one. The clock starts once the whole form has arrived, or
+sending it slowly would use the wait up. The password grant holds its own errors.
+The wait is where the answer leaves, not inside a shared "verify" function: counting
+the failure, its audit row and the code page come after the check and differ by
+reason, and waiting inside would keep a database connection.
 *To reverse:* remove the `tracing::info!` in `routes::auth_api::authenticate`.
 
 ## Migration order

@@ -94,7 +94,14 @@ async fn handle(
         Some(GrantType::RefreshToken) => super::user_grants::refresh_token(st, &tenant, headers, params).await,
         Some(GrantType::DeviceCode) => super::device::device_code_grant(st, &tenant, headers, params).await,
         Some(GrantType::JwtBearer) => super::user_grants::on_behalf_of(st, &tenant, headers, params).await,
-        Some(GrantType::Password) => super::user_grants::password(st, &tenant, headers, params).await,
+        Some(GrantType::Password) => {
+            let received = tokio::time::Instant::now();
+            let answer = super::user_grants::password(st, &tenant, headers, params).await;
+            if answer.is_err() {
+                super::floor::hold(received).await;
+            }
+            answer
+        }
         None => Err(AadError::unsupported_grant_type(grant_type)),
     }
 }

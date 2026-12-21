@@ -21,7 +21,7 @@
 //! - **Say why a check failed.** Every failure about the user is the same answer,
 //!   byte for byte, so the endpoint cannot be used to learn which accounts exist,
 //!   which are disabled, or whether a password was right. The reason goes to the
-//!   audit log.
+//!   audit log. Nor does the time it takes: see [`floor`].
 //!
 //! A check counts toward the account's lockout only when exactly one of the two
 //! factors is right: a right code with a wrong password, or a right password
@@ -37,6 +37,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use crate::AppState;
 use crate::apps::{self, Application, ServicePrincipal};
@@ -46,6 +47,7 @@ use crate::db::{Actor, Event};
 use crate::error::AadError;
 use crate::ratelimit::{Hit, Limit, app_key};
 use crate::routes::audit::{self, Channel, SignInReason, clip};
+use crate::routes::floor;
 use crate::tenant::{self, Tenant};
 use crate::users::{self, Attempt, AuthResult, User};
 
@@ -71,6 +73,35 @@ fn mask_password(password: &str) -> String {
         }
         _ => std::iter::repeat_n(MASK, chars.len()).collect(),
     }
+}
+
+/// How many digits an authenticator code has.
+const CODE_DIGITS: usize = 6;
+
+/// How many characters are shown at each end of what was sent as a code but is
+/// not one.
+const CODE_ENDS_SHOWN: usize = 2;
+
+/// The code field for the server log. Six digits are shown as sent: a code is
+/// good for one time step only. Anything else is often a password typed at the
+/// wrong prompt, so only its first and last two characters are shown
+/// (`password@` becomes `pa*****d@`). Four characters or fewer have nothing
+/// between those ends, and are shown whole. Counted in characters, not bytes.
+fn loggable_code(sent: &str) -> String {
+    if sent.len() == CODE_DIGITS && sent.bytes().all(|b| b.is_ascii_digit()) {
+        return sent.to_string();
+    }
+    let last_shown_from = sent.chars().count().saturating_sub(CODE_ENDS_SHOWN);
+    sent.chars()
+        .enumerate()
+        .map(|(i, c)| {
+            if i < CODE_ENDS_SHOWN || i >= last_shown_from {
+                c
+            } else {
+                MASK
+            }
+        })
+        .collect()
 }
 
 /// What the caller sends.
@@ -195,6 +226,7 @@ pub async fn authenticate(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let received = Instant::now();
     let tenant = match tenant::resolve(&st.pool, &tenant_key).await {
         Ok(Some(t)) => t,
         Ok(None) => return caller_error(StatusCode::NOT_FOUND, "invalid_tenant", "There is no such tenant."),
@@ -219,22 +251,28 @@ pub async fn authenticate(
         );
     };
     // The server log (not the audit log) shows what was sent, for an operator
-    // working out why a prompt fails. The code is shown as sent: it is good for
-    // one time step only.
+    // working out why a prompt fails: the password masked, and the code only if
+    // it is one.
     let verified = verify(&st, &tenant, &app, &sp, &check).await;
     tracing::info!(
         tenant = %tenant.id,
         client_id = %app.app_id,
         upn = %check.upn,
         password = %mask_password(&check.password),
-        otp = %check.otp,
+        otp = %loggable_code(&check.otp),
         result = matches!(verified, Ok(Some(_))),
         "auth api credential check"
     );
     match verified {
         Ok(Some(user)) => succeeded(&st, &tenant, &app, &sp, &user).await,
-        Ok(None) => failed(),
-        Err(e) => AadError::from(e).into_response(),
+        Ok(None) => {
+            floor::hold(received).await;
+            failed()
+        }
+        Err(e) => {
+            floor::hold(received).await;
+            AadError::from(e).into_response()
+        }
     }
 }
 
@@ -402,7 +440,7 @@ async fn succeeded(st: &AppState, tenant: &Tenant, app: &Application, sp: &Servi
 
 #[cfg(test)]
 mod tests {
-    use super::mask_password;
+    use super::{loggable_code, mask_password};
 
     #[test]
     fn masks_all_but_the_ends() {
@@ -416,5 +454,29 @@ mod tests {
         assert_eq!(mask_password(""), "");
         assert_eq!(mask_password("a"), "*");
         assert_eq!(mask_password("ab"), "**");
+    }
+
+    #[test]
+    fn a_six_digit_code_is_logged_as_sent() {
+        assert_eq!(loggable_code("012345"), "012345");
+    }
+
+    #[test]
+    fn what_is_not_a_code_is_masked_between_its_ends() {
+        assert_eq!(loggable_code("password@"), "pa*****d@");
+        assert_eq!(loggable_code("abcdef"), "ab**ef");
+        assert_eq!(loggable_code("12345"), "12*45", "too short for a code");
+        assert_eq!(loggable_code("1234567"), "12***67", "too long for a code");
+        assert_eq!(loggable_code("123 456"), "12***56");
+        assert_eq!(loggable_code("pässwörd"), "pä****rd", "by characters, not bytes");
+        assert_eq!(loggable_code("١٢٣٤٥٦"), "١٢**٥٦", "digits, but not of a code");
+        assert_eq!(loggable_code("ééé"), "ééé", "six bytes, three characters");
+    }
+
+    #[test]
+    fn a_short_code_is_logged_whole() {
+        for sent in ["", "1", "ab", "abc", "abcd", "é", "日本", "😀😀😀"] {
+            assert_eq!(loggable_code(sent), sent);
+        }
     }
 }

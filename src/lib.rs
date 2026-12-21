@@ -10,6 +10,7 @@ pub mod auth_api;
 pub mod claims;
 pub mod config;
 pub mod config_file;
+pub mod credentials;
 pub mod db;
 pub mod directory;
 pub mod error;

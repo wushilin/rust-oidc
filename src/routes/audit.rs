@@ -333,6 +333,43 @@ pub async fn known_sign_in_failure(
     }
 }
 
+/// A wrong code from someone holding the password (or a session), which
+/// [`crate::credentials`] has counted; `locked` when that locked the account.
+pub async fn wrong_code(
+    st: &AppState,
+    tenant_id: &str,
+    user_id: &str,
+    channel: Channel,
+    client_id: Option<&str>,
+    locked: bool,
+) {
+    let details = serde_json::json!({ "via": channel.as_str() });
+    record(
+        st,
+        tenant_id,
+        Actor::Id(user_id),
+        Event::MfaFailed,
+        Some(user_id),
+        details.clone(),
+    )
+    .await;
+    if locked {
+        let mut details = details;
+        if let Some(id) = client_id {
+            details["clientId"] = id.into();
+        }
+        record(
+            st,
+            tenant_id,
+            Actor::Id(user_id),
+            Event::Lockout,
+            Some(user_id),
+            details,
+        )
+        .await;
+    }
+}
+
 pub async fn sign_in_failure(
     st: &AppState,
     tenant_id: &str,

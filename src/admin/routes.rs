@@ -25,10 +25,11 @@ use crate::admin::view::{self, Chrome, Tab};
 use crate::admin::{APP_READ, APP_WRITE, AUDIT_READ, BINDING_READ, GROUP_READ, KEY_READ, TENANT_READ, USER_READ};
 use crate::admin::{apps as app_pages, audit as audit_pages, flow as flow_pages, groups as group_pages};
 use crate::admin::{keys as key_pages, settings as settings_pages, tenants as tenant_pages};
+use crate::credentials::{self, CodeCheck, PasswordCheck, Place};
 use crate::db::{Actor, Event};
 use crate::routes::audit::{self, Channel, SignInReason};
 use crate::tenant::{self, Tenant};
-use crate::users::{self, Attempt, AuthResult};
+use crate::users::{self, AuthResult, AuthTrace};
 
 /// Form fields, parsed the same way the sign-in flow parses them.
 pub type Params = HashMap<String, String>;
@@ -492,40 +493,23 @@ async fn signin(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> 
         }
     };
 
-    // The lockout counter is settled once it is known what the attempt had
-    // right: with the code, where one is asked (decision 55).
-    let outcome = users::authenticate_deferred(&st.pool, &home, upn, password).await;
-    let (result, mut trace) = match outcome {
+    let checked = match credentials::verify_password(&st.pool, Place::Console(&home), upn, password).await {
         Ok(v) => v,
         Err(e) => {
             tracing::error!("console sign-in failed: {e}");
             return view::server_error();
         }
     };
-    let user = match result {
-        AuthResult::Ok(user) => user,
-        AuthResult::InvalidCredentials => {
-            // Under Enforced, the code page a right password would lead to, so
-            // the page never says which of the two was wrong.
-            if let Some(page) = console_unverified_page(&st, &home, trace.user_id.as_deref(), upn).await {
-                if trace.user_id.is_none() {
-                    sign_in_failed(&st, &home, upn, &result, &trace).await;
-                }
-                return page;
+    let user = match checked {
+        PasswordCheck::Right(user) => user,
+        PasswordCheck::AskCodeAnyway(user) => {
+            if user.is_none() {
+                let (wrong, trace) = (AuthResult::InvalidCredentials, AuthTrace::default());
+                sign_in_failed(&st, &home, upn, &wrong, &trace).await;
             }
-            if let Some(id) = trace.user_id.as_deref() {
-                match users::settle_attempt(&st.pool, id, Attempt::Failed).await {
-                    Ok(locked) => trace.lockout_triggered = locked,
-                    Err(e) => {
-                        tracing::error!("console sign-in failed: {e}");
-                        return view::server_error();
-                    }
-                }
-            }
-            sign_in_failed(&st, &home, upn, &result, &trace).await;
-            return sign_in_page(&st, upn, Some(SIGN_IN_FAILED));
+            return console_unverified_page(&st, &home, user.as_ref(), upn).await;
         }
-        AuthResult::Locked | AuthResult::Disabled => {
+        PasswordCheck::Refused(result, trace) => {
             sign_in_failed(&st, &home, upn, &result, &trace).await;
             return sign_in_page(&st, upn, Some(SIGN_IN_FAILED));
         }
@@ -542,7 +526,7 @@ async fn signin(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> 
     // A code comes next: the counter waits for it. Otherwise the password was
     // all this sign-in asks, and settles it now.
     if step != crate::mfa::Step::Verify
-        && let Err(e) = users::settle_attempt(&st.pool, &user.id, Attempt::Succeeded).await
+        && let Err(e) = credentials::password_was_enough(&st.pool, &user.id).await
     {
         tracing::error!("console sign-in failed: {e}");
         return view::server_error();
@@ -553,43 +537,36 @@ async fn signin(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> 
     }
 }
 
-/// After a wrong password, where the account's tenant enforces MFA: the code page
-/// a right password would have led to, for an account with an authenticator and
-/// for a name that names no account. `None` elsewhere, and the wrong password
-/// counts at once. Only under Enforced, as at application sign-in
-/// (`routes::authorize`): elsewhere the page would say which accounts exist.
-async fn console_unverified_page(st: &AppState, home: &Tenant, user_id: Option<&str>, upn: &str) -> Option<Response> {
-    if !home.settings.enforces_mfa() {
-        return None;
-    }
-    let shown = match user_id {
-        Some(id) => {
-            let user = users::find(&st.pool, &home.id, id).await.ok().flatten()?;
-            let step = crate::mfa::step(&st.pool, home, id, crate::mfa::At::Console)
-                .await
-                .ok()?;
-            if step != crate::mfa::Step::Verify {
-                return None;
-            }
-            user.upn
-        }
-        None => upn.to_string(),
-    };
+/// The code page after a wrong password ([`PasswordCheck::AskCodeAnyway`]),
+/// shown exactly as a right one's.
+async fn console_unverified_page(st: &AppState, home: &Tenant, user: Option<&users::User>, typed: &str) -> Response {
+    let user_id = user.map(|u| u.id.as_str());
+    let upn = user.map_or(typed, |u| u.upn.as_str());
     match crate::mfa::begin_unverified(&st.pool, &home.id, user_id, crate::session::KeepSignedIn::No, None).await {
-        Ok(ticket) => Some(console_mfa_page(
-            st,
-            home,
-            &shown,
-            crate::mfa::Purpose::Verify,
-            &ticket,
-            None,
-            None,
-        )),
+        Ok(ticket) => console_mfa_page(st, home, upn, crate::mfa::Purpose::Verify, &ticket, None, None),
         Err(e) => {
             tracing::error!("MFA could not start during console sign-in: {e}");
-            Some(view::server_error())
+            view::server_error()
         }
     }
+}
+
+/// A code posted while the account is locked: it was not looked at. The console
+/// never says that an account is locked.
+async fn console_locked(st: &AppState, home: &Tenant, ticket: &str, user: &users::User) -> Response {
+    let _ = crate::mfa::finish(&st.pool, ticket).await;
+    audit::known_sign_in_failure(
+        st,
+        &home.id,
+        &user.id,
+        &user.upn,
+        SignInReason::Locked,
+        Channel::Console,
+        None,
+        false,
+    )
+    .await;
+    sign_in_page(st, &user.upn, Some(SIGN_IN_FAILED))
 }
 
 /// A code posted on a console code page shown after a wrong password: never a
@@ -608,15 +585,20 @@ async fn console_unverified_step(
     } else {
         users::find(&st.pool, &home.id, &waiting.user_id).await.ok().flatten()
     };
-    let code_right = match &user {
-        Some(u) => matches!(crate::mfa::check(&st.pool, &u.id, typed).await, Ok(Some(_))),
-        None => false,
+    let check = match credentials::verify_code(&st.pool, waiting, typed).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("MFA check failed during console sign-in: {e}");
+            return view::server_error();
+        }
     };
-    if let (true, Some(u)) = (code_right, &user) {
+    if check == CodeCheck::Locked
+        && let Some(u) = &user
+    {
+        return console_locked(st, home, ticket, u).await;
+    }
+    if let (CodeCheck::WrongPassword { locked }, Some(u)) = (check, &user) {
         let _ = crate::mfa::finish(&st.pool, ticket).await;
-        let locked = users::settle_attempt(&st.pool, &u.id, Attempt::Failed)
-            .await
-            .unwrap_or(false);
         audit::known_sign_in_failure(
             st,
             &home.id,
@@ -810,14 +792,9 @@ async fn console_second_step(st: &AppState, form: &Params, op: crate::html::Logi
             let _ = crate::mfa::finish(&st.pool, ticket).await;
             console_session(st, &home, &user).await
         }
-        Purpose::Verify => match crate::mfa::check(&st.pool, &user.id, typed).await {
-            Ok(Some(factor)) => {
+        Purpose::Verify => match credentials::verify_code(&st.pool, &waiting, typed).await {
+            Ok(CodeCheck::Right(factor)) => {
                 let _ = crate::mfa::finish(&st.pool, ticket).await;
-                // Both factors right: the count the password left alone is cleared.
-                if let Err(e) = users::settle_attempt(&st.pool, &user.id, Attempt::Succeeded).await {
-                    tracing::error!("console sign-in failed: {e}");
-                    return view::server_error();
-                }
                 audit::record(
                     st,
                     &home.id,
@@ -829,29 +806,11 @@ async fn console_second_step(st: &AppState, form: &Params, op: crate::html::Logi
                 .await;
                 console_finish(st, &home, &user, true).await
             }
-            Ok(None) => {
-                audit::record(
-                    st,
-                    &home.id,
-                    Actor::Id(&user.id),
-                    crate::db::Event::MfaFailed,
-                    Some(&user.id),
-                    json!({ "via": Channel::Console.as_str() }),
-                )
-                .await;
-                // A right password with a wrong code: what lockout is for.
-                if let Ok(true) = users::settle_attempt(&st.pool, &user.id, Attempt::Failed).await {
-                    let details = json!({ "via": Channel::Console.as_str() });
-                    audit::record(
-                        st,
-                        &home.id,
-                        Actor::Id(&user.id),
-                        crate::db::Event::Lockout,
-                        Some(&user.id),
-                        details,
-                    )
-                    .await;
-                }
+            Ok(CodeCheck::Locked) => console_locked(st, &home, ticket, &user).await,
+            // The password of this step was right, so the code is what is wrong.
+            Ok(check) => {
+                let locked = matches!(check, CodeCheck::WrongCode { locked: true });
+                audit::wrong_code(st, &home.id, &user.id, Channel::Console, None, locked).await;
                 match crate::mfa::failed_attempt(&st.pool, ticket).await {
                     Ok(true) => console_mfa_page(st, &home, &user.upn, Purpose::Verify, ticket, None, Some(MFA_WRONG)),
                     _ => sign_in_page(st, &user.upn, Some(MFA_EXPIRED)),

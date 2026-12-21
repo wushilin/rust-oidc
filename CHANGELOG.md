@@ -3,6 +3,24 @@
 Notable changes to rust-oidc. Releases before 0.6.0 are described on their
 [GitHub release pages](https://github.com/wushilin/rust-oidc/releases).
 
+## Unreleased
+
+### Changed
+
+- Every password and second-factor check goes through one module, which alone
+  decides what counts toward lockout.
+- Where MFA is enforced, a wrong password at My Account or the device sign-in leads
+  to the code page, as at applications and the console, and counts toward lockout
+  only when the code after it is right. A stranger can no longer lock an account
+  from those two pages. Tenants that do not enforce MFA are unchanged.
+
+### Fixed
+
+- A code page opened before an account was locked no longer signs in while it is.
+- The device sign-in says that an account may not use the application only after the
+  code, so it no longer confirms the password to someone without the second factor.
+- Wrong attempts made at the same moment are each counted toward lockout.
+
 ## 0.7.2
 
 ### Fixed

@@ -43,13 +43,14 @@ use crate::AppState;
 use crate::apps::{self, Application, ServicePrincipal};
 use crate::auth_api::{AUTH_API_APP_ID, AuthApiPermission};
 use crate::claims::{Acr, Amr, IdType};
+use crate::credentials::{self, BothCheck};
 use crate::db::{Actor, Event};
 use crate::error::AadError;
 use crate::ratelimit::{Hit, Limit, app_key};
 use crate::routes::audit::{self, Channel, SignInReason, clip};
 use crate::routes::floor;
 use crate::tenant::{self, Tenant};
-use crate::users::{self, Attempt, AuthResult, User};
+use crate::users::{self, AuthResult, User};
 
 /// The one answer to every failed check about the user.
 const FAILED_CODE: &str = "invalid_credentials";
@@ -304,86 +305,49 @@ async fn verify(
             return Ok(None);
         }
     }
-    // The password, then the code, both checked whatever the other was: the
-    // answer never says which was wrong, and neither does the time it takes. An
-    // unknown name is checked too (against a dummy hash), so it takes as long as
-    // a known one.
-    let (result, mut trace) = users::authenticate_deferred(&st.pool, tenant, &check.upn, &check.password).await?;
-    let code_right = match (&result, trace.user_id.as_deref()) {
-        // A right code is spent even when the password was wrong, so a code
-        // someone has seen buys one guess at the password, not many.
-        (AuthResult::Ok(_) | AuthResult::InvalidCredentials, Some(id)) => {
-            crate::mfa::check_authenticator_code(&st.pool, id, &check.otp).await?
-        }
-        _ => false,
-    };
-    let user = match (result, Factors::of_code(code_right)) {
-        (AuthResult::Ok(user), Factors::CodeRight) => user,
-        // The password is known to the caller: what lockout is for.
-        (AuthResult::Ok(user), Factors::CodeWrong) => {
-            let locked = users::settle_attempt(&st.pool, &user.id, Attempt::Failed).await?;
+    // Both checked whatever the other was: the answer never says which was wrong,
+    // and neither does the time it takes. An unknown name is checked too (against
+    // a dummy hash).
+    let checked =
+        credentials::verify_password_and_code(&st.pool, tenant, &check.upn, &check.password, &check.otp).await?;
+    let (result, trace) = match checked {
+        BothCheck::Right(user) => return accepted(st, tenant, app, user).await,
+        BothCheck::WrongCode { user, locked } => {
             record_failure(st, tenant, &user, app, SignInReason::BadCode).await;
             if locked {
                 record_lockout(st, tenant, &user.id, app).await;
             }
             return Ok(None);
         }
-        (AuthResult::InvalidCredentials, factors) if trace.user_id.is_some() => {
-            let user_id = trace.user_id.clone().unwrap_or_default();
-            if factors == Factors::CodeWrong {
-                // Neither factor: someone with nothing cannot lock the account.
-                if let Some(user) = users::find(&st.pool, &tenant.id, &user_id).await? {
-                    record_failure(st, tenant, &user, app, SignInReason::BadPasswordAndCode).await;
-                }
-                return Ok(None);
+        BothCheck::BothWrong { user_id } => {
+            if let Some(user) = users::find(&st.pool, &tenant.id, &user_id).await? {
+                record_failure(st, tenant, &user, app, SignInReason::BadPasswordAndCode).await;
             }
-            // The code is in the caller's hands: the password is what stands.
-            trace.lockout_triggered = users::settle_attempt(&st.pool, &user_id, Attempt::Failed).await?;
-            audit::sign_in_failure(
-                st,
-                &tenant.id,
-                &check.upn,
-                &AuthResult::InvalidCredentials,
-                &trace,
-                Channel::AuthApi,
-                &app.app_id,
-            )
-            .await;
             return Ok(None);
         }
-        (other, _) => {
-            audit::sign_in_failure(
-                st,
-                &tenant.id,
-                &check.upn,
-                &other,
-                &trace,
-                Channel::AuthApi,
-                &app.app_id,
-            )
-            .await;
-            return Ok(None);
-        }
+        BothCheck::WrongPassword(trace) => (AuthResult::InvalidCredentials, trace),
+        BothCheck::Refused(result, trace) => (result, trace),
     };
+    audit::sign_in_failure(
+        st,
+        &tenant.id,
+        &check.upn,
+        &result,
+        &trace,
+        Channel::AuthApi,
+        &app.app_id,
+    )
+    .await;
+    Ok(None)
+}
+
+/// Both factors are right; the account must still be free to use its password.
+async fn accepted(st: &AppState, tenant: &Tenant, app: &Application, user: User) -> anyhow::Result<Option<User>> {
     if users::must_change_password(&st.pool, &user.id).await? {
         record_failure(st, tenant, &user, app, SignInReason::MustChangePassword).await;
         return Ok(None);
     }
-    users::settle_attempt(&st.pool, &user.id, Attempt::Succeeded).await?;
     Ok(Some(user))
-}
-
-/// Whether the code sent with the password was right.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Factors {
-    CodeRight,
-    CodeWrong,
-}
-
-impl Factors {
-    fn of_code(right: bool) -> Self {
-        if right { Self::CodeRight } else { Self::CodeWrong }
-    }
 }
 
 /// This check locked the account.

@@ -20,10 +20,11 @@ use axum::http::{HeaderMap, header};
 use axum::response::Response;
 use serde_json::json;
 
-use super::audit::{self, Actor, Channel, Event};
+use super::audit::{self, Actor, Channel, Event, SignInReason};
 use crate::AppState;
 use crate::admin::routes::Settled;
 use crate::claims::Amr;
+use crate::credentials::{self, Accept, CodeCheck, Confirmation, PasswordCheck, Place};
 use crate::error::AadError;
 use crate::html::{self, AccountOp, AccountTab, LoginOp};
 use crate::mfa::{self, Purpose};
@@ -33,7 +34,7 @@ use crate::txn::{
     self,
     ops::self_service::{ReplaceRecoveryCodes, SignOutEverywhere},
 };
-use crate::users::{self, Attempt, AuthResult, User};
+use crate::users::{self, AuthResult, AuthTrace, User};
 use crate::util::ct_eq;
 
 type Params = HashMap<String, String>;
@@ -443,51 +444,47 @@ pub async fn post(
 /// The sign-in form: the password, then whatever comes after it.
 ///
 /// A right password that will be asked for a code settles nothing yet: the code
-/// does, as at an application's sign-in (decision 55). A wrong password counts
-/// at once.
+/// does, as at an application's sign-in (decision 55), and where MFA is enforced
+/// a wrong password leads to the code page too ([`crate::credentials`]).
 async fn password(st: &AppState, tenant: &Tenant, headers: &HeaderMap, form: &Params) -> Response {
     let upn = get(form, "upn").trim();
-    let (outcome, mut trace) = match users::authenticate_deferred(&st.pool, tenant, upn, get(form, "password")).await {
-        Ok(o) => o,
-        Err(e) => return fail(tenant, e),
-    };
-    // No code to wait for on a wrong password: it counts now.
-    if matches!(outcome, AuthResult::InvalidCredentials)
-        && let Some(id) = trace.user_id.as_deref()
-    {
-        trace.lockout_triggered = match users::settle_attempt(&st.pool, id, Attempt::Failed).await {
-            Ok(locked) => locked,
+    let keep = KeepSignedIn::chosen(tenant, html::ticked(form, html::KEEP_SIGNED_IN));
+    let checked =
+        match credentials::verify_password(&st.pool, Place::MyAccount(tenant), upn, get(form, "password")).await {
+            Ok(c) => c,
             Err(e) => return fail(tenant, e),
         };
-    }
-    audit::sign_in_failure(st, &tenant.id, upn, &outcome, &trace, Channel::MyAccount, "").await;
-    let user = match outcome {
-        AuthResult::Ok(user) => user,
-        AuthResult::InvalidCredentials => {
-            let hint = tenant::not_ours_hint(&st.pool, tenant, upn, false).await;
-            return login_page(
-                st,
-                tenant,
-                upn,
-                Some(
-                    hint.as_deref()
-                        .unwrap_or("Your account or password is incorrect. (AADSTS50126)"),
-                ),
-            );
+    let user = match checked {
+        PasswordCheck::Right(user) => user,
+        PasswordCheck::AskCodeAnyway(user) => {
+            if user.is_none() {
+                let (wrong, trace) = (AuthResult::InvalidCredentials, AuthTrace::default());
+                audit::sign_in_failure(st, &tenant.id, upn, &wrong, &trace, Channel::MyAccount, "").await;
+                if let Some(hint) = tenant::not_ours_hint(&st.pool, tenant, upn, false).await {
+                    return login_page(st, tenant, upn, Some(&hint));
+                }
+            }
+            let shown = user.as_ref().map_or(upn, |u| u.upn.as_str());
+            let user_id = user.as_ref().map(|u| u.id.as_str());
+            return match mfa::begin_unverified(&st.pool, &tenant.id, user_id, keep, None).await {
+                Ok(ticket) => step_page(st, tenant, shown, Purpose::Verify, &ticket, None, false, None),
+                Err(e) => fail(tenant, e),
+            };
         }
-        AuthResult::Locked => {
-            return login_page(
-                st,
-                tenant,
-                upn,
-                Some("Your account is temporarily locked. Try again later. (AADSTS50053)"),
-            );
-        }
-        AuthResult::Disabled => {
-            return login_page(st, tenant, upn, Some("Your account has been disabled. (AADSTS50057)"));
+        PasswordCheck::Refused(outcome, trace) => {
+            audit::sign_in_failure(st, &tenant.id, upn, &outcome, &trace, Channel::MyAccount, "").await;
+            let hint;
+            let message = match outcome {
+                AuthResult::Locked => ACCOUNT_LOCKED,
+                AuthResult::Disabled => "Your account has been disabled. (AADSTS50057)",
+                AuthResult::Ok(_) | AuthResult::InvalidCredentials => {
+                    hint = tenant::not_ours_hint(&st.pool, tenant, upn, false).await;
+                    hint.as_deref().unwrap_or(BAD_CREDENTIALS)
+                }
+            };
+            return login_page(st, tenant, upn, Some(message));
         }
     };
-    let keep = KeepSignedIn::chosen(tenant, html::ticked(form, html::KEEP_SIGNED_IN));
     let step = match mfa::step(&st.pool, tenant, &user.id, mfa::At::MyAccount).await {
         Ok(step) => step,
         Err(e) => return fail(tenant, e),
@@ -501,7 +498,7 @@ async fn password(st: &AppState, tenant: &Tenant, headers: &HeaderMap, form: &Pa
         return start(st, tenant, &user, Purpose::Verify, false, keep).await;
     }
     // The password is all this sign-in asks: it settles the count now.
-    if let Err(e) = users::settle_attempt(&st.pool, &user.id, Attempt::Succeeded).await {
+    if let Err(e) = credentials::password_was_enough(&st.pool, &user.id).await {
         return fail(tenant, e);
     }
     if remembered {
@@ -514,14 +511,84 @@ async fn password(st: &AppState, tenant: &Tenant, headers: &HeaderMap, form: &Pa
     }
 }
 
+const BAD_CREDENTIALS: &str = "Your account or password is incorrect. (AADSTS50126)";
+const ACCOUNT_LOCKED: &str = "Your account is temporarily locked. Try again later. (AADSTS50053)";
+
+async fn code_refused(st: &AppState, tenant: &Tenant, user: &User, reason: SignInReason, locked: bool) {
+    audit::known_sign_in_failure(
+        st,
+        &tenant.id,
+        &user.id,
+        &user.upn,
+        reason,
+        Channel::MyAccount,
+        Some(""),
+        locked,
+    )
+    .await;
+}
+
+/// A code posted while the account is locked: it was not looked at.
+async fn locked_page(st: &AppState, tenant: &Tenant, ticket: &str, user: &User) -> Response {
+    let _ = mfa::finish(&st.pool, ticket).await;
+    code_refused(st, tenant, user, SignInReason::Locked, false).await;
+    login_page(st, tenant, &user.upn, Some(ACCOUNT_LOCKED))
+}
+
+/// A code posted on a page shown after a wrong password: never a sign-in, and a
+/// wrong code is answered exactly as on a right password's page.
+async fn unverified_step(
+    st: &AppState,
+    tenant: &Tenant,
+    ticket: &str,
+    waiting: &mfa::Pending,
+    typed: &str,
+) -> Response {
+    // By id, whatever its tenant: the ticket may come from an application's page,
+    // which takes other tenants' accounts, and what counts is always recorded.
+    let user = match users::find_by_id(&st.pool, &waiting.user_id).await {
+        Ok(u) => u,
+        Err(e) => return fail(tenant, e),
+    };
+    let check = match credentials::verify_code(&st.pool, waiting, typed).await {
+        Ok(c) => c,
+        Err(e) => return fail(tenant, e),
+    };
+    if let Some(u) = &user {
+        match check {
+            CodeCheck::Locked => return locked_page(st, tenant, ticket, u).await,
+            CodeCheck::WrongPassword { locked } => {
+                let _ = mfa::finish(&st.pool, ticket).await;
+                code_refused(st, tenant, u, SignInReason::BadPassword, locked).await;
+                return login_page(st, tenant, &u.upn, Some(BAD_CREDENTIALS));
+            }
+            _ => code_refused(st, tenant, u, SignInReason::BadPasswordAndCode, false).await,
+        }
+    }
+    let upn = user.as_ref().map_or("", |u| u.upn.as_str());
+    match mfa::failed_attempt(&st.pool, ticket).await {
+        Ok(true) => step_page(st, tenant, upn, Purpose::Verify, ticket, None, false, Some(WRONG_CODE)),
+        _ => login_page(st, tenant, "", Some(EXPIRED)),
+    }
+}
+
 /// A posted code, authenticator set-up or new password.
 async fn pending_step(st: &AppState, tenant: &Tenant, headers: &HeaderMap, form: &Params, op: LoginOp) -> Response {
     let ticket = get(form, html::MFA_TICKET);
     let typed = get(form, html::MFA_CODE);
     let voluntary = get(form, "request") == VOLUNTARY;
-    let Ok(Some(waiting)) = mfa::pending(&st.pool, ticket, &tenant.id).await else {
+    // This page shows the code page after a wrong password too, so it reads such
+    // a ticket; the check below comes before anything else.
+    let Ok(Some(waiting)) = mfa::pending_either(&st.pool, ticket, &tenant.id).await else {
         return login_page(st, tenant, "", Some(EXPIRED));
     };
+    // A code page after a wrong password: never a sign-in, whatever is posted.
+    if !waiting.password_right {
+        if waiting.purpose != Purpose::Verify || op != LoginOp::MfaVerify {
+            return login_page(st, tenant, "", Some(EXPIRED));
+        }
+        return unverified_step(st, tenant, ticket, &waiting, typed).await;
+    }
     let user = match users::find(&st.pool, &tenant.id, &waiting.user_id).await {
         Ok(Some(u)) if u.enabled => u,
         _ => return login_page(st, tenant, "", Some(EXPIRED)),
@@ -545,13 +612,9 @@ async fn pending_step(st: &AppState, tenant: &Tenant, headers: &HeaderMap, form:
     match waiting.purpose {
         // My Account has its own page for setting one up; it never suggests one.
         Purpose::Suggest => login_page(st, tenant, "", Some(EXPIRED)),
-        Purpose::Verify => match mfa::check(&st.pool, &user.id, typed).await {
-            Ok(Some(factor)) => {
+        Purpose::Verify => match credentials::verify_code(&st.pool, &waiting, typed).await {
+            Ok(CodeCheck::Right(factor)) => {
                 let _ = mfa::finish(&st.pool, ticket).await;
-                // Both factors right: the count the password left alone is cleared.
-                if let Err(e) = users::settle_attempt(&st.pool, &user.id, Attempt::Succeeded).await {
-                    return fail(tenant, e);
-                }
                 let device = if voluntary {
                     None
                 } else {
@@ -573,13 +636,11 @@ async fn pending_step(st: &AppState, tenant: &Tenant, headers: &HeaderMap, form:
                 let resp = finish(st, tenant, headers, &user, true, waiting.keep).await;
                 super::authorize::with_device_cookie(st, resp, device)
             }
-            Ok(None) => {
-                // A right password with a wrong code: what lockout is for.
-                if let Err(e) =
-                    super::authorize::wrong_code_counted(st, &tenant.id, &user.id, Channel::MyAccount, None).await
-                {
-                    return fail(tenant, e);
-                }
+            Ok(CodeCheck::Locked) => locked_page(st, tenant, ticket, &user).await,
+            // The password of this step was right, so the code is what is wrong.
+            Ok(check) => {
+                let locked = matches!(check, CodeCheck::WrongCode { locked: true });
+                audit::wrong_code(st, &tenant.id, &user.id, Channel::MyAccount, None, locked).await;
                 match mfa::failed_attempt(&st.pool, ticket).await {
                     Ok(true) => step_page(
                         st,
@@ -729,8 +790,9 @@ async fn action(
         }
         AccountOp::Password => {
             let current_ok = matches!(
-                users::authenticate(&st.pool, tenant, &user.upn, get(form, html::CURRENT_PASSWORD)).await,
-                Ok(AuthResult::Ok(_))
+                credentials::verify_password_only(&st.pool, tenant, None, &user.upn, get(form, html::CURRENT_PASSWORD))
+                    .await,
+                Ok((AuthResult::Ok(_), _))
             );
             if !current_ok {
                 return refuse("Your current password is not right.").await;
@@ -765,46 +827,27 @@ async fn action(
         // toward lockout as at sign-in, and a locked account is refused, so the
         // page is no place to guess at a second factor.
         AccountOp::MfaReplace => {
-            match users::is_locked(&st.pool, &user.id).await {
-                Ok(false) => {}
-                Ok(true) => return refuse(LOCKED).await,
-                Err(e) => return fail(tenant, e),
-            }
-            match mfa::check(&st.pool, &user.id, typed).await {
-                Ok(Some(_)) => start(st, tenant, user, Purpose::Enroll, true, keep).await,
-                Ok(None) => {
-                    if let Err(e) =
-                        super::authorize::wrong_code_counted(st, &tenant.id, &user.id, Channel::MyAccount, None).await
-                    {
-                        return fail(tenant, e);
-                    }
+            match credentials::confirm_with_code(&st.pool, &user.id, typed, Accept::AnyFactor).await {
+                Ok(Confirmation::Right) => start(st, tenant, user, Purpose::Enroll, true, keep).await,
+                Ok(Confirmation::Locked) => refuse(LOCKED).await,
+                Ok(Confirmation::Wrong { locked }) => {
+                    audit::wrong_code(st, &tenant.id, &user.id, Channel::MyAccount, None, locked).await;
                     refuse("That code didn't work.").await
                 }
                 Err(e) => fail(tenant, e),
             }
         }
         AccountOp::RecoveryCodes => {
-            match users::is_locked(&st.pool, &user.id).await {
-                Ok(false) => {}
-                Ok(true) => return refuse(LOCKED).await,
-                Err(e) => return fail(tenant, e),
-            }
             // An authenticator code, not a recovery code: new codes are for whoever
             // still has the authenticator.
-            let digits = typed.trim().replace(' ', "");
-            let is_authenticator_code = digits.len() == 6 && digits.chars().all(|c| c.is_ascii_digit());
-            let confirmed = is_authenticator_code
-                && matches!(
-                    mfa::check(&st.pool, &user.id, &digits).await,
-                    Ok(Some(mfa::Factor::Authenticator))
-                );
-            if !confirmed {
-                if let Err(e) =
-                    super::authorize::wrong_code_counted(st, &tenant.id, &user.id, Channel::MyAccount, None).await
-                {
-                    return fail(tenant, e);
+            match credentials::confirm_with_code(&st.pool, &user.id, typed, Accept::AuthenticatorOnly).await {
+                Ok(Confirmation::Right) => {}
+                Ok(Confirmation::Locked) => return refuse(LOCKED).await,
+                Ok(Confirmation::Wrong { locked }) => {
+                    audit::wrong_code(st, &tenant.id, &user.id, Channel::MyAccount, None, locked).await;
+                    return refuse("That code didn't work. Use the six-digit code from your authenticator.").await;
                 }
-                return refuse("That code didn't work. Use the six-digit code from your authenticator.").await;
+                Err(e) => return fail(tenant, e),
             }
             let replace = ReplaceRecoveryCodes {
                 tenant_id: tenant.id.clone(),

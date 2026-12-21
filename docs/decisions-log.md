@@ -1768,7 +1768,8 @@ is right. Decided without asking:
   full once the code is right, so a refusal still comes, then.
 - **Device-code sign-in and My Account are unchanged** for now: a wrong password
   there counts at once in both modes. (Their codes were brought under the same
-  rule the next day: decision 56.)
+  rule the next day: decision 56; their passwords after 0.7.2: "One credential
+  gateway", below.)
 
 ## Security review of 2026-11-06
 
@@ -1791,6 +1792,7 @@ not where the data is.
   left aside.
 - **A wrong password still counts at once on those two pages**, in both modes: the
   hiding of decision 55 stays with application and console sign-in under Enforced.
+  (Changed after 0.7.2: see "One credential gateway", below.)
 - **A signed-in user confirming with a code** (new phone, new recovery codes) gets
   no free guesses either: a wrong code counts toward lockout, and a locked account is
   refused there (`users::is_locked`), so a stolen session cannot replace the second
@@ -2294,3 +2296,34 @@ Both depart from Entra; the owner chose them.
 - Unchanged: My apps lists only assigned applications, and the Auth API credential
   check still needs a real assignment, so that an application cannot test an
   administrator's password without one.
+
+### One credential gateway, after v0.7.2
+
+- **`src/credentials.rs` is the only place that checks a password or a second factor
+  and the only place that decides what counts toward lockout** (the owner agreed to
+  it). The application, console, My Account and device sign-ins, the Auth API, the
+  password grant and My Account's own confirmations ask it and get a verdict; before,
+  each had its own copy of the rule, which is how decision 56 came about.
+  `tests/rejection_floor.rs` fails if another file calls the checks behind it, and
+  lists every file that asks the gateway. Hashes and secrets are still read only in
+  the storage layer.
+- **My Account and the device sign-in follow decision 55 in full** (the owner agreed):
+  under Enforced a wrong password leads to the code page there too, for unknown names
+  as well, and counts only when the code after it is right. Before, a stranger could
+  lock any account of an Enforced tenant from those two pages. This replaces the third
+  point of decision 56. Its first still holds: a code page after a wrong password signs
+  nobody in. Both pages now read such a ticket (`mfa::pending_either`) and turn it to a
+  step of its own before anything else.
+- **Permissive is unchanged**: a wrong password counts at once, so a stranger can still
+  lock an account there. A code page would say which accounts have an authenticator.
+- Decided without asking:
+  - **A lockout holds at the code step too.** Code pages opened before the account was
+    locked could still be used, each for five tries, and a right one signed in. Now the
+    code is not looked at (and not spent) while the account is locked.
+  - **The device sign-in says whether the account may use the application only after
+    the code**, as applications do since decision 55. It said so before the code, which
+    told someone with only the password that it was right.
+  - **The database adds one to the count**, instead of writing back a number read
+    earlier, so guesses sent at the same moment are each counted.
+  - The 300 ms wait stays where the answer leaves (`routes::floor`), not in the gateway,
+    for the reasons in decision 47.

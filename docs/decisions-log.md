@@ -1578,6 +1578,12 @@ reads the server log reads that too.
 it is six digits. Bots, and people at the wrong prompt, send the password in its
 place, which put passwords in the log. Anything else shows its first and last two
 characters with the rest masked; four characters or fewer are shown whole.
+*Also after 0.7.1 (the owner asked for it):* a failed check is answered no sooner than
+300 ms after the request arrived, because checks that stop early (not assigned, no
+authenticator, locked, throttled) answered faster than one that weighs a password. A
+check that takes longer is answered when it is done. Refusals of the calling
+application itself (token, request format, its own limit) say nothing about a user
+and are not held.
 *To reverse:* remove the `tracing::info!` in `routes::auth_api::authenticate`.
 
 ## Migration order

@@ -296,7 +296,10 @@ async fn every_failure_about_the_user_is_the_same_answer() {
         ),
     ];
     for (case, upn, password, otp) in &cases {
+        let asked = std::time::Instant::now();
         let (status, body) = w.check(&token, upn, password, otp).await;
+        // However early the check stopped, its speed does not say so.
+        assert!(asked.elapsed() >= std::time::Duration::from_millis(300), "{case}");
         assert_eq!(status, 200, "{case}");
         assert_eq!(body, FAILED, "{case}");
     }
